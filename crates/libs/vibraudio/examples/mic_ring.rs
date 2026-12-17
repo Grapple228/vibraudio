@@ -48,6 +48,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // PRODUCER: читаем с микрофона
     let producer_handle = thread::spawn(move || {
+        #[allow(clippy::let_unit_value)] // Windows: guard MMCSS
         let _handle = vibraudio_thread::configure_audio_thread(
             Priority::Critical,
             #[cfg(target_os = "windows")]
@@ -75,6 +76,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // CONSUMER: читаем из буфера и пишем в колонки
     let running_clone2 = running.clone();
     let consumer_handle = thread::spawn(move || {
+        #[allow(clippy::let_unit_value)] // Windows: guard MMCSS
         let _handle = vibraudio_thread::configure_audio_thread(
             Priority::Critical,
             #[cfg(target_os = "windows")]

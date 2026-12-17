@@ -1,3 +1,5 @@
+#[cfg(not(target_arch = "wasm32"))]
+use crate::io_loops;
 use crate::platform::DefaultBackend;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -7,6 +9,8 @@ use vibraudio_core::StreamDirection;
 use vibraudio_core::sample::Sample;
 use vibraudio_core::{Error, Result};
 use vibraudio_ringbuffer::{BufferReader, BufferWriter};
+use vibraudio_ringbuffer::{Consumer, Producer};
+use vibraudio_rt::{StreamStats, StreamStatsSnapshot};
 use vibraudio_thread::Priority;
 
 #[cfg(target_arch = "wasm32")]
@@ -46,14 +50,36 @@ use vibraudio_thread::thread::{self, JoinHandle};
 #[cfg(target_arch = "wasm32")]
 type TaskHandle = tokio_with_wasm::task::JoinHandle<()>;
 
+/// Настройки аудио-потока (приоритет, MMCSS на Windows).
+#[derive(Clone, Copy, Debug)]
+pub struct ThreadConfig {
+    pub priority: Priority,
+    #[cfg(target_os = "windows")]
+    pub mmcss: vibraudio_thread::MmcssValue,
+}
+
+impl Default for ThreadConfig {
+    fn default() -> Self {
+        Self {
+            priority: Priority::Critical,
+            #[cfg(target_os = "windows")]
+            mmcss: vibraudio_thread::MmcssValue::Audio,
+        }
+    }
+}
+
 pub const RING_SIZE: usize = crate::platform::FRAMES * 2;
 
 pub struct Speakers<S: Sample> {
     config: AudioConfig,
+    stats: Arc<StreamStats>,
     #[cfg(not(target_arch = "wasm32"))]
     handle: Option<JoinHandle<()>>,
     #[cfg(target_arch = "wasm32")]
     handle: Option<TaskHandle>,
+    /// Callback-поток WebAudio (новый API `start`).
+    #[cfg(target_arch = "wasm32")]
+    web: Option<vibraudio_web::WebStream>,
     running: Arc<AtomicBool>,
     phantom: PhantomData<S>,
 }
@@ -62,7 +88,10 @@ impl<S: Sample> Speakers<S> {
     pub fn new(config: AudioConfig) -> Result<Self> {
         Ok(Self {
             handle: None,
+            #[cfg(target_arch = "wasm32")]
+            web: None,
             config,
+            stats: Arc::default(),
             running: Arc::new(AtomicBool::new(false)),
             phantom: PhantomData,
         })
@@ -85,9 +114,13 @@ impl<S: Sample> Speakers<S> {
         backend.configure(&self.config)?;
 
         let channels = self.config.channels;
+        // Флаг выставляется ДО spawn: иначе поток может увидеть false и сразу выйти.
+        self.running.store(true, Ordering::SeqCst);
         let running = self.running.clone();
 
         let handle = thread::spawn(move || {
+            // Windows: возвращается guard MMCSS, привязка обязательна (иначе дропнется сразу).
+            #[allow(clippy::let_unit_value)]
             let _handle = vibraudio_thread::configure_audio_thread(
                 priority,
                 #[cfg(target_os = "windows")]
@@ -104,6 +137,9 @@ impl<S: Sample> Speakers<S> {
                     if let Err(e) = backend.write_frames(&buffer[..read], channels) {
                         tracing::error!("❌ Playback error: {e}");
                     }
+                } else {
+                    // Кольцо пусто: не крутимся вхолостую (раньше жгло 100% ядра на Linux).
+                    thread::sleep(std::time::Duration::from_micros(500));
                 }
 
                 #[cfg(target_os = "windows")]
@@ -114,6 +150,75 @@ impl<S: Sample> Speakers<S> {
         self.handle = Some(handle);
         self.running.store(true, Ordering::SeqCst);
         Ok(())
+    }
+
+    /// Запуск воспроизведения на дефолтном устройстве (кольцо в кадрах).
+    /// `async` на всех платформах: на web нужны AudioContext/worklet, на native
+    /// внутри нет ожиданий. Вызов одинаков везде: `speakers.start(rx, cfg).await?`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn start(&mut self, rx: Consumer<S>, cfg: ThreadConfig) -> Result<()> {
+        use vibraudio_core::Backend;
+
+        let mut backend = DefaultBackend::<S>::open("default", StreamDirection::Playback)?;
+        backend.configure(&self.config)?;
+        self.start_with(backend, rx, cfg)
+    }
+
+    /// Запуск воспроизведения на уже настроенном бэкенде (тесты, симуляторы).
+    /// `rx.stride()` обязан совпадать с числом каналов конфигурации.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn start_with<B: vibraudio_core::Backend<S>>(
+        &mut self,
+        backend: B,
+        rx: Consumer<S>,
+        cfg: ThreadConfig,
+    ) -> Result<()> {
+        let channels = self.config.channels;
+        if rx.stride() != channels.as_usize() {
+            return Err(Error::InvalidConfig);
+        }
+        if self.running.swap(true, Ordering::SeqCst) {
+            return Err(Error::AlreadyRunning);
+        }
+
+        let running = self.running.clone();
+        let stats = self.stats.clone();
+        let spawned = thread::Builder::new()
+            .name("vibraudio-playback".into())
+            .spawn(move || {
+                // Windows: возвращается guard MMCSS, привязка обязательна (иначе дропнется сразу).
+                #[allow(clippy::let_unit_value)]
+                let _guard = vibraudio_thread::configure_audio_thread(
+                    cfg.priority,
+                    #[cfg(target_os = "windows")]
+                    cfg.mmcss,
+                );
+                let mut backend = backend;
+                io_loops::playback_loop(
+                    &mut backend,
+                    rx,
+                    channels,
+                    crate::platform::FRAMES,
+                    &running,
+                    &stats,
+                );
+            });
+
+        match spawned {
+            Ok(handle) => {
+                self.handle = Some(handle);
+                Ok(())
+            }
+            Err(e) => {
+                self.running.store(false, Ordering::SeqCst);
+                Err(Error::Io(e))
+            }
+        }
+    }
+
+    /// Счётчики потока (underrun, ошибки устройства, обработанные кадры).
+    pub fn stats(&self) -> StreamStatsSnapshot {
+        self.stats.snapshot()
     }
 
     /// 1:1 with `run`, async methods only.
@@ -174,6 +279,10 @@ impl<S: Sample> Speakers<S> {
 
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::SeqCst);
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.web = None; // Drop отключает узел воркле́та и освобождает слот
+        }
         if let Some(handle) = self.handle.take() {
             #[cfg(not(target_arch = "wasm32"))]
             let _ = handle.join();
@@ -185,10 +294,14 @@ impl<S: Sample> Speakers<S> {
 
 pub struct Mic<S: Sample> {
     config: AudioConfig,
+    stats: Arc<StreamStats>,
     #[cfg(not(target_arch = "wasm32"))]
     handle: Option<JoinHandle<()>>,
     #[cfg(target_arch = "wasm32")]
     handle: Option<TaskHandle>,
+    /// Callback-поток WebAudio (новый API `start`).
+    #[cfg(target_arch = "wasm32")]
+    web: Option<vibraudio_web::WebStream>,
     running: Arc<AtomicBool>,
     phantom: PhantomData<S>,
 }
@@ -200,7 +313,10 @@ impl<S: Sample> Mic<S> {
             handle: None,
             #[cfg(target_arch = "wasm32")]
             handle: None,
+            #[cfg(target_arch = "wasm32")]
+            web: None,
             config,
+            stats: Arc::default(),
             running: Arc::new(AtomicBool::new(false)),
             phantom: PhantomData,
         })
@@ -223,9 +339,13 @@ impl<S: Sample> Mic<S> {
         backend.configure(&self.config)?;
 
         let channels = self.config.channels;
+        // Флаг выставляется ДО spawn: иначе поток может увидеть false и сразу выйти.
+        self.running.store(true, Ordering::SeqCst);
         let running = self.running.clone();
 
         let handle = thread::spawn(move || {
+            // Windows: возвращается guard MMCSS, привязка обязательна (иначе дропнется сразу).
+            #[allow(clippy::let_unit_value)]
             let _handle = vibraudio_thread::configure_audio_thread(
                 priority,
                 #[cfg(target_os = "windows")]
@@ -260,6 +380,73 @@ impl<S: Sample> Mic<S> {
         self.handle = Some(handle);
         self.running.store(true, Ordering::SeqCst);
         Ok(())
+    }
+
+    /// Запуск захвата с дефолтного устройства (async на всех платформах, см. `Speakers::start`) (кольцо в кадрах).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn start(&mut self, tx: Producer<S>, cfg: ThreadConfig) -> Result<()> {
+        use vibraudio_core::Backend;
+
+        let mut backend = DefaultBackend::<S>::open("default", StreamDirection::Capture)?;
+        backend.configure(&self.config)?;
+        self.start_with(backend, tx, cfg)
+    }
+
+    /// Запуск захвата на уже настроенном бэкенде (тесты, симуляторы).
+    /// `tx.stride()` обязан совпадать с числом каналов конфигурации.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn start_with<B: vibraudio_core::Backend<S>>(
+        &mut self,
+        backend: B,
+        tx: Producer<S>,
+        cfg: ThreadConfig,
+    ) -> Result<()> {
+        let channels = self.config.channels;
+        if tx.stride() != channels.as_usize() {
+            return Err(Error::InvalidConfig);
+        }
+        if self.running.swap(true, Ordering::SeqCst) {
+            return Err(Error::AlreadyRunning);
+        }
+
+        let running = self.running.clone();
+        let stats = self.stats.clone();
+        let spawned = thread::Builder::new()
+            .name("vibraudio-capture".into())
+            .spawn(move || {
+                // Windows: возвращается guard MMCSS, привязка обязательна (иначе дропнется сразу).
+                #[allow(clippy::let_unit_value)]
+                let _guard = vibraudio_thread::configure_audio_thread(
+                    cfg.priority,
+                    #[cfg(target_os = "windows")]
+                    cfg.mmcss,
+                );
+                let mut backend = backend;
+                io_loops::capture_loop(
+                    &mut backend,
+                    tx,
+                    channels,
+                    crate::platform::FRAMES,
+                    &running,
+                    &stats,
+                );
+            });
+
+        match spawned {
+            Ok(handle) => {
+                self.handle = Some(handle);
+                Ok(())
+            }
+            Err(e) => {
+                self.running.store(false, Ordering::SeqCst);
+                Err(Error::Io(e))
+            }
+        }
+    }
+
+    /// Счётчики потока (overrun, ошибки устройства, обработанные кадры).
+    pub fn stats(&self) -> StreamStatsSnapshot {
+        self.stats.snapshot()
     }
 
     /// 1:1 with `run`, async methods only.
@@ -324,11 +511,82 @@ impl<S: Sample> Mic<S> {
 
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::SeqCst);
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.web = None; // Drop отключает узел воркле́та и освобождает слот
+        }
         if let Some(handle) = self.handle.take() {
             #[cfg(not(target_arch = "wasm32"))]
             let _ = handle.join();
             #[cfg(target_arch = "wasm32")]
             handle.abort();
         }
+    }
+}
+
+/// Web: тот же API, что и на native (`start(rx, cfg).await`). Воркле́т напрямую
+/// тянет данные из `rx` без промежуточных колец и задач главного потока.
+/// Одновременно поддерживается один поток воспроизведения и один захвата.
+#[cfg(target_arch = "wasm32")]
+impl Speakers<f32> {
+    pub async fn start(&mut self, rx: Consumer<f32>, _cfg: ThreadConfig) -> Result<()> {
+        if rx.stride() != self.config.channels.as_usize() {
+            return Err(Error::InvalidConfig);
+        }
+        if self.running.swap(true, Ordering::SeqCst) {
+            return Err(Error::AlreadyRunning);
+        }
+        let bridge =
+            vibraudio_rt::PlaybackBridge::new(rx, self.stats.clone()).inspect_err(|_| {
+                self.running.store(false, Ordering::SeqCst);
+            })?;
+        match vibraudio_web::WebStream::start_playback(bridge).await {
+            Ok(stream) => {
+                self.web = Some(stream);
+                Ok(())
+            }
+            Err(e) => {
+                self.running.store(false, Ordering::SeqCst);
+                Err(e)
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Mic<f32> {
+    pub async fn start(&mut self, tx: Producer<f32>, _cfg: ThreadConfig) -> Result<()> {
+        if tx.stride() != self.config.channels.as_usize() {
+            return Err(Error::InvalidConfig);
+        }
+        if self.running.swap(true, Ordering::SeqCst) {
+            return Err(Error::AlreadyRunning);
+        }
+        let bridge =
+            vibraudio_rt::CaptureBridge::new(tx, self.stats.clone()).inspect_err(|_| {
+                self.running.store(false, Ordering::SeqCst);
+            })?;
+        match vibraudio_web::WebStream::start_capture(bridge).await {
+            Ok(stream) => {
+                self.web = Some(stream);
+                Ok(())
+            }
+            Err(e) => {
+                self.running.store(false, Ordering::SeqCst);
+                Err(e)
+            }
+        }
+    }
+}
+
+impl<S: Sample> Drop for Speakers<S> {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl<S: Sample> Drop for Mic<S> {
+    fn drop(&mut self) {
+        self.stop();
     }
 }

@@ -6,7 +6,7 @@ pub mod thread {
     pub use std::thread::*;
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Priority {
     Critical,
     Highest,
@@ -41,6 +41,7 @@ impl Priority {
 }
 
 #[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MmcssValue {
     Audio,
     Capture,

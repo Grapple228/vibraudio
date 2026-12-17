@@ -22,6 +22,7 @@ workspace = true
 # -- App Libs
 vibraudio-core = { path = "../../libs/vibraudio-core" }
 vibraudio-ringbuffer = { path = "../../libs/vibraudio-ringbuffer" }
+vibraudio-rt = { path = "../../libs/vibraudio-rt" }
 # -- Tracing
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -70,6 +71,7 @@ web-sys = { version = "0.3", features = [
     # Микрофон: getUserMedia -> MediaStream -> SourceNode
     "MediaDevices",
     "MediaStream",
+    "MediaStreamTrack",
     "MediaStreamConstraints",
     "MediaStreamAudioSourceNode",
     "MediaTrackConstraints",

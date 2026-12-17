@@ -14,7 +14,7 @@ _*
 # -- Audio
 *.flac
 *.mp3
-
+*.patch
 # -- Rust
 target/
 # !Cargo.lock # commented by default

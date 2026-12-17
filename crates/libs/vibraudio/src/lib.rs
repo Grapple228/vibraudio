@@ -11,6 +11,10 @@ pub mod mp3 {
 
 pub mod devices;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod io_loops;
+pub use vibraudio_rt::{PlaybackFill, StreamStats, StreamStatsSnapshot};
+
 #[doc = "hidden"]
 pub mod ringbuffer {
     pub use vibraudio_ringbuffer::*;

@@ -19,7 +19,7 @@ fn main() {
         build.compiler(clang);
         build.archiver(ar);
         build.flag("--target=wasm32-wasi");
-        build.flag(&format!("--sysroot={}", sysroot.display()));
+        build.flag(format!("--sysroot={}", sysroot.display()));
     }
 
     build.compile("minimp3");

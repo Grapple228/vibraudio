@@ -7,6 +7,7 @@ use vibraudio_core::{
     AudioConfig, AudioFormatInfo, Backend, Channels, Error, Result, StreamDirection, sample::Sample,
 };
 use vibraudio_ringbuffer::{BufferReader, BufferWriter};
+use vibraudio_rt::{CaptureBridge, PlaybackBridge, Slot, SlotRun};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use web_sys::{
@@ -76,6 +77,17 @@ fn playback_pair() -> &'static (PlayWriter, PlayReader) {
 static mut INPUT: [f32; MAX_FRAMES * 2] = [0.0; MAX_FRAMES * 2];
 static mut OUTPUT: [f32; MAX_FRAMES * 2] = [0.0; MAX_FRAMES * 2];
 
+// ---------------------------------------------------------------------------
+// Callback-слоты нового API (`Speakers::start` / `Mic::start`).
+//
+// Воркле́т вызывает `*_process` на аудио-потоке: он берёт слот через `try_lock`
+// (никогда не блокируется; если главный поток прямо сейчас меняет слот — блок
+// отдаётся тишиной). Главный поток меняет слот коротким спином на `try_lock`,
+// так как `Atomics.wait` на главном потоке запрещён.
+// ---------------------------------------------------------------------------
+static PLAYBACK_SLOT: Slot<PlaybackBridge> = Slot::new();
+static CAPTURE_SLOT: Slot<CaptureBridge> = Slot::new();
+
 // One AudioContext for the whole app — one hardware clock, no ppm drift.
 thread_local! {
     static SHARED_CTX: RefCell<Option<AudioContext>> = const { RefCell::new(None) };
@@ -100,6 +112,15 @@ pub fn capture_process(frames: u32) {
     if frames == 0 {
         return;
     }
+    // Новый API: данные идут сразу в кольцо пользователя.
+    // SAFETY: INPUT — статический буфер на MAX_FRAMES*2 f32, в него пишет только
+    // воркле́т непосредственно перед этим вызовом.
+    let input: &[f32] =
+        unsafe { std::slice::from_raw_parts(std::ptr::addr_of!(INPUT) as *const f32, frames * 2) };
+    match CAPTURE_SLOT.run(|bridge| bridge.ingest_stereo(input)) {
+        SlotRun::Ran(()) | SlotRun::Busy => return,
+        SlotRun::Empty => {}
+    }
     let input_frames: &[StereoFrame] = unsafe {
         std::slice::from_raw_parts(std::ptr::addr_of!(INPUT) as *const StereoFrame, frames)
     };
@@ -112,6 +133,22 @@ pub fn playback_process(frames: u32) {
     let frames = (frames as usize).min(MAX_FRAMES);
     if frames == 0 {
         return;
+    }
+    // Новый API: блок заполняется из кольца пользователя общей логикой
+    // (`PlaybackFill`), одинаковой с native.
+    // SAFETY: OUTPUT — статический буфер на MAX_FRAMES*2 f32, из него читает
+    // только воркле́т сразу после этого вызова.
+    let out: &mut [f32] = unsafe {
+        std::slice::from_raw_parts_mut(std::ptr::addr_of_mut!(OUTPUT) as *mut f32, frames * 2)
+    };
+    match PLAYBACK_SLOT.run(|bridge| bridge.render_stereo(out)) {
+        SlotRun::Ran(()) => return,
+        SlotRun::Busy => {
+            // Слот меняется прямо сейчас: тишина, без блокировки.
+            out.fill(0.0);
+            return;
+        }
+        SlotRun::Empty => {}
     }
     let output_frames: &mut [StereoFrame] = unsafe {
         std::slice::from_raw_parts_mut(std::ptr::addr_of_mut!(OUTPUT) as *mut StereoFrame, frames)
@@ -517,3 +554,77 @@ impl<S: Sample> Drop for WebBackend<S> {
 
 unsafe impl<S: Sample> Send for WebBackend<S> {}
 unsafe impl<S: Sample> Sync for WebBackend<S> {}
+
+impl Inner {
+    /// Отключить узлы от графа и освободить микрофон (Drop сам этого не делает).
+    fn shutdown(&self) {
+        let _ = self._node.disconnect();
+        if let Some(g) = &self._gain {
+            let _ = g.disconnect();
+        }
+        if let Some(src) = &self._mic_source {
+            let _ = src.disconnect();
+        }
+        if let Some(stream) = &self._mic_stream {
+            let tracks = stream.get_tracks();
+            for i in 0..tracks.length() {
+                if let Ok(t) = tracks.get(i).dyn_into::<web_sys::MediaStreamTrack>() {
+                    t.stop();
+                }
+            }
+        }
+    }
+}
+
+/// Поток WebAudio нового API. Владеет узлами воркле́та; `Drop` отключает их и
+/// освобождает слот, так что поведение совпадает с остановкой native-потока.
+pub struct WebStream {
+    inner: Option<Inner>,
+    direction: StreamDirection,
+}
+
+impl WebStream {
+    pub async fn start_playback(bridge: PlaybackBridge) -> Result<Self> {
+        PLAYBACK_SLOT.install(bridge)?;
+        match WebBackend::<f32>::build(StreamDirection::Playback).await {
+            Ok(inner) => Ok(Self {
+                inner: Some(inner),
+                direction: StreamDirection::Playback,
+            }),
+            Err(e) => {
+                PLAYBACK_SLOT.clear();
+                Err(e)
+            }
+        }
+    }
+
+    pub async fn start_capture(bridge: CaptureBridge) -> Result<Self> {
+        CAPTURE_SLOT.install(bridge)?;
+        match WebBackend::<f32>::build(StreamDirection::Capture).await {
+            Ok(inner) => Ok(Self {
+                inner: Some(inner),
+                direction: StreamDirection::Capture,
+            }),
+            Err(e) => {
+                CAPTURE_SLOT.clear();
+                Err(e)
+            }
+        }
+    }
+}
+
+impl Drop for WebStream {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            inner.shutdown();
+        }
+        match self.direction {
+            StreamDirection::Playback => PLAYBACK_SLOT.clear(),
+            StreamDirection::Capture => CAPTURE_SLOT.clear(),
+        }
+    }
+}
+
+// JS-объекты живут в потоке, создавшем поток; как и `WebBackend`, помечаем Send,
+// чтобы `Speakers`/`Mic` можно было хранить в общих структурах.
+unsafe impl Send for WebStream {}

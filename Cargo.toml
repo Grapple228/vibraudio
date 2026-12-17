@@ -26,6 +26,7 @@ members = [
     "crates/libs/vibraudio-core",
     "crates/libs/vibraudio-thread",
     "crates/libs/vibraudio-ringbuffer",
+    "crates/libs/vibraudio-rt",
     "crates/libs/vibraudio-alsa",
     "crates/libs/vibraudio-wasapi",
     "crates/libs/vibraudio-web",

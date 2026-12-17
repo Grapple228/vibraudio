@@ -26,6 +26,7 @@ workspace = true
 # -- Core
 vibraudio-core = { path = "../../libs/vibraudio-core" }
 vibraudio-ringbuffer = { path = "../../libs/vibraudio-ringbuffer" }
+vibraudio-rt = { path = "../../libs/vibraudio-rt" }
 vibraudio-mp3 = { path = "../../libs/vibraudio-mp3", optional = true }
 vibraudio-thread = { path = "../../libs/vibraudio-thread" }
 

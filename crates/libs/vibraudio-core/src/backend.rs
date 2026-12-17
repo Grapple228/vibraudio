@@ -45,11 +45,11 @@ pub trait Backend<S: Sample>: Sized + Send + 'static {
     }
 
     fn configure_smart(&mut self, selection: &FormatSelection) -> Result<AudioFormatInfo> {
-        if let Some(preferred) = &selection.preferred {
-            if !selection.auto_select {
+        if let Some(preferred) = &selection.preferred
+            && !selection.auto_select {
                 // Пробуем exact формат
                 match self.configure_with_format(preferred, selection.latency_us) {
-                    Ok(_) => return Ok(preferred.clone()),
+                    Ok(_) => return Ok(*preferred),
                     Err(_) => {
                         if !selection.auto_select {
                             return Err(crate::Error::InvalidConfig);
@@ -57,7 +57,6 @@ pub trait Backend<S: Sample>: Sized + Send + 'static {
                     }
                 }
             }
-        }
 
         // Авто-выбор: получаем список форматов и выбираем лучший
         let formats = self.supported_formats()?;
@@ -74,7 +73,7 @@ pub trait Backend<S: Sample>: Sized + Send + 'static {
             find_best_match(&formats, preferred)
         } else {
             // Берем первый доступный (обычно системный формат)
-            formats[0].clone()
+            formats[0]
         };
 
         self.configure_with_format(&selected, selection.latency_us)?;
@@ -99,7 +98,7 @@ fn find_best_match(available: &[AudioFormatInfo], preferred: &AudioFormatInfo) -
             && format.sample_rate == preferred.sample_rate
             && format.bits_per_sample == preferred.bits_per_sample
         {
-            return format.clone();
+            return *format;
         }
     }
 
@@ -127,5 +126,5 @@ fn find_best_match(available: &[AudioFormatInfo], preferred: &AudioFormatInfo) -
         }
     }
 
-    best.cloned().unwrap_or_else(|| available[0].clone())
+    best.cloned().unwrap_or_else(|| available[0])
 }

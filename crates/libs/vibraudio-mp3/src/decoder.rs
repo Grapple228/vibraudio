@@ -58,6 +58,12 @@ impl Mp3Decoder {
     }
 }
 
+impl Default for Mp3Decoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub struct Mp3StreamDecoder<R: Read> {
     reader: R,
     decoder: Mp3Decoder,

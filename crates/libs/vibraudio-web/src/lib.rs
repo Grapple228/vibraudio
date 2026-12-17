@@ -5,6 +5,8 @@ mod backend;
 pub use backend::FRAMES;
 #[cfg(target_arch = "wasm32")]
 pub use backend::WebBackend;
+#[cfg(target_arch = "wasm32")]
+pub use backend::WebStream;
 
 #[cfg(target_arch = "wasm32")]
 mod yield_impl {
