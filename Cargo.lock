@@ -803,6 +803,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "vibraudio-core",
+ "vibraudio-rt",
  "windows",
 ]
 

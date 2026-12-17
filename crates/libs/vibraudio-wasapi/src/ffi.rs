@@ -35,10 +35,32 @@ pub struct IMMDeviceEnumerator {
     vtable: *const c_void,
 }
 
+#[repr(C)]
+pub struct IMMDeviceCollection {
+    vtable: *const c_void,
+}
+
+#[repr(C)]
+pub struct IPropertyStore {
+    vtable: *const c_void,
+}
+
 // Constants
 pub const AUDCLNT_SHAREMODE_SHARED: u32 = 0;
 pub const AUDCLNT_SHAREMODE_EXCLUSIVE: u32 = 1;
-pub const AUDCLNT_STREAMFLAGS_EVENTCALLBACK: u32 = 0x00040000;
+pub const AUDCLNT_STREAMFLAGS_EVENTCALLBACK: u32 = 0x0004_0000;
+/// Движок ОС сам конвертирует формат потока в формат микшера (Windows 7+).
+pub const AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM: u32 = 0x8000_0000;
+pub const AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY: u32 = 0x0800_0000;
+pub const AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY: u32 = 0x1;
+pub const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x2;
+/// `GetBuffer` вернул пустой пакет (успех, `ReleaseBuffer` не нужен).
+pub const AUDCLNT_S_BUFFER_EMPTY: i32 = 0x0889_0001;
+pub const DEVICE_STATE_ACTIVE: u32 = 0x1;
+pub const STGM_READ: u32 = 0;
+pub const WAIT_OBJECT_0: u32 = 0;
+pub const WAIT_TIMEOUT: u32 = 0x102;
+pub const VT_LPWSTR: u16 = 31;
 pub const CLSCTX_INPROC_SERVER: u32 = 1;
 
 // GUID structure
@@ -49,6 +71,42 @@ pub struct GUID {
     pub data2: u16,
     pub data3: u16,
     pub data4: [u8; 8],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct PROPERTYKEY {
+    pub fmtid: GUID,
+    pub pid: u32,
+}
+
+/// PKEY_Device_FriendlyName: {a45c254e-df1c-4efd-8020-67d146a850e0}, 14
+pub const PKEY_Device_FriendlyName: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID {
+        data1: 0xa45c254e,
+        data2: 0xdf1c,
+        data3: 0x4efd,
+        data4: [0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0],
+    },
+    pid: 14,
+};
+
+/// PROPVARIANT: 16 байт на x86, 24 на x64 (union занимает 2 слова указателя).
+#[repr(C)]
+pub struct PROPVARIANT {
+    pub vt: u16,
+    pub reserved: [u16; 3],
+    pub val: [usize; 2],
+}
+
+impl PROPVARIANT {
+    pub const fn empty() -> Self {
+        Self {
+            vt: 0,
+            reserved: [0; 3],
+            val: [0; 2],
+        }
+    }
 }
 
 // CLSID_MMDeviceEnumerator: {BCDE0395-E52F-467C-8E3D-C4579291692E}
@@ -183,6 +241,19 @@ unsafe extern "system" {
         ppv: *mut *mut c_void,
     ) -> i32;
     pub fn CoTaskMemFree(pv: *mut c_void);
+    pub fn PropVariantClear(pvar: *mut PROPVARIANT) -> i32;
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    pub fn CreateEventW(
+        attrs: *mut c_void,
+        manual_reset: i32,
+        initial_state: i32,
+        name: *const u16,
+    ) -> *mut c_void;
+    pub fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+    pub fn CloseHandle(handle: *mut c_void) -> i32;
 }
 
 // IMMDeviceEnumerator methods
@@ -248,7 +319,8 @@ pub unsafe fn IMMDevice_Activate(
 pub unsafe fn IMMDevice_GetId(device: *mut IMMDevice, id: *mut *mut u16) -> i32 {
     type Func = unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> i32;
     unsafe {
-        let func: Func = vtable_call(device as *mut c_void, 4);
+        // IMMDevice: Activate=3, OpenPropertyStore=4, GetId=5, GetState=6.
+        let func: Func = vtable_call(device as *mut c_void, 5);
         func(device as *mut c_void, id)
     }
 }
@@ -446,5 +518,80 @@ pub unsafe fn IAudioCaptureClient_ReleaseBuffer(
     unsafe {
         let func: Func = vtable_call(client as *mut c_void, 4);
         func(client as *mut c_void, num_frames_read)
+    }
+}
+
+// IMMDeviceEnumerator::GetDevice (index 5)
+#[inline]
+pub unsafe fn IMMDeviceEnumerator_GetDevice(
+    enumerator: *mut IMMDeviceEnumerator,
+    id: *const u16,
+    device: *mut *mut IMMDevice,
+) -> i32 {
+    type Func = unsafe extern "system" fn(*mut c_void, *const u16, *mut *mut IMMDevice) -> i32;
+    unsafe {
+        let func: Func = vtable_call(enumerator as *mut c_void, 5);
+        func(enumerator as *mut c_void, id, device)
+    }
+}
+
+// IMMDevice::OpenPropertyStore (index 4)
+#[inline]
+pub unsafe fn IMMDevice_OpenPropertyStore(
+    device: *mut IMMDevice,
+    access: u32,
+    store: *mut *mut IPropertyStore,
+) -> i32 {
+    type Func = unsafe extern "system" fn(*mut c_void, u32, *mut *mut IPropertyStore) -> i32;
+    unsafe {
+        let func: Func = vtable_call(device as *mut c_void, 4);
+        func(device as *mut c_void, access, store)
+    }
+}
+
+// IPropertyStore::GetValue (index 5)
+#[inline]
+pub unsafe fn IPropertyStore_GetValue(
+    store: *mut IPropertyStore,
+    key: *const PROPERTYKEY,
+    value: *mut PROPVARIANT,
+) -> i32 {
+    type Func = unsafe extern "system" fn(*mut c_void, *const PROPERTYKEY, *mut PROPVARIANT) -> i32;
+    unsafe {
+        let func: Func = vtable_call(store as *mut c_void, 5);
+        func(store as *mut c_void, key, value)
+    }
+}
+
+// IMMDeviceCollection::GetCount (3) / Item (4)
+#[inline]
+pub unsafe fn IMMDeviceCollection_GetCount(coll: *mut IMMDeviceCollection, count: *mut u32) -> i32 {
+    type Func = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
+    unsafe {
+        let func: Func = vtable_call(coll as *mut c_void, 3);
+        func(coll as *mut c_void, count)
+    }
+}
+
+#[inline]
+pub unsafe fn IMMDeviceCollection_Item(
+    coll: *mut IMMDeviceCollection,
+    index: u32,
+    device: *mut *mut IMMDevice,
+) -> i32 {
+    type Func = unsafe extern "system" fn(*mut c_void, u32, *mut *mut IMMDevice) -> i32;
+    unsafe {
+        let func: Func = vtable_call(coll as *mut c_void, 4);
+        func(coll as *mut c_void, index, device)
+    }
+}
+
+// IAudioClient::SetEventHandle (index 13)
+#[inline]
+pub unsafe fn IAudioClient_SetEventHandle(client: *mut IAudioClient, event: *mut c_void) -> i32 {
+    type Func = unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32;
+    unsafe {
+        let func: Func = vtable_call(client as *mut c_void, 13);
+        func(client as *mut c_void, event)
     }
 }

@@ -3,6 +3,7 @@ use core::ffi::{c_char, c_int, c_uint, c_void};
 use vibraudio_core::{SampleFormat, StreamDirection};
 
 pub enum SndPcm {}
+pub enum SndPcmHwParams {}
 
 pub type SndPcmSframesT = i64;
 pub type SndPcmUframesT = u64;
@@ -69,6 +70,25 @@ unsafe extern "C" {
     pub fn snd_pcm_recover(pcm: *mut SndPcm, err: c_int, silent: c_int) -> c_int;
 
     pub fn snd_strerror(errnum: c_int) -> *const c_char;
+
+    // hw_params: запрос возможностей устройства
+    pub fn snd_pcm_hw_params_malloc(ptr: *mut *mut SndPcmHwParams) -> c_int;
+    pub fn snd_pcm_hw_params_free(obj: *mut SndPcmHwParams);
+    pub fn snd_pcm_hw_params_any(pcm: *mut SndPcm, params: *mut SndPcmHwParams) -> c_int;
+    pub fn snd_pcm_hw_params_get_channels_min(
+        params: *const SndPcmHwParams,
+        val: *mut c_uint,
+    ) -> c_int;
+    pub fn snd_pcm_hw_params_get_channels_max(
+        params: *const SndPcmHwParams,
+        val: *mut c_uint,
+    ) -> c_int;
+    pub fn snd_pcm_hw_params_test_rate(
+        pcm: *mut SndPcm,
+        params: *mut SndPcmHwParams,
+        val: c_uint,
+        dir: c_int,
+    ) -> c_int;
 }
 
 impl SndPcmFormatT {

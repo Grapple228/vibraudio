@@ -1,44 +1,45 @@
 // ./src/backend.rs
+use crate::com::*;
 use crate::error::FromWindows;
 use crate::ffi::*;
 use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use tracing::{debug, error, info};
 use vibraudio_core::Channels;
 use vibraudio_core::{
-    AudioConfig, AudioFormatInfo, Backend, Error, Result, StreamDirection, sample::Sample,
+    AudioConfig, AudioFormatInfo, Backend, Error, Result, SampleFormat, StreamDirection,
+    sample::Sample,
 };
-
-const COINIT_MULTITHREADED: u32 = 0x0;
-
-static COM_INITIALIZED: OnceLock<()> = OnceLock::new();
-
-fn ensure_com_initialized() {
-    COM_INITIALIZED.get_or_init(|| unsafe {
-        let hr = CoInitializeEx(ptr::null_mut(), COINIT_MULTITHREADED);
-        if hr < 0 {
-            error!("CoInitializeEx failed with code: {}", hr);
-        } else {
-            debug!("COM initialized successfully");
-        }
-    });
-}
+use vibraudio_rt::CarryBuf;
 
 pub const FRAMES: usize = 512;
 
+/// Сколько ждём события устройства перед возвратом «ничего не готово».
+/// Событие приходит раз в период движка (~10 мс), так что это запас, а не латентность.
+const WAIT_MS: u32 = 20;
+
+/// WASAPI shared-режим, event-driven.
+///
+/// * Формат потока ВСЕГДА равен запрошенному (`AUTOCONVERTPCM`): движок ОС сам
+///   приводит его к формату микшера, поэтому устройство с 44.1 кГц или mono-микрофон
+///   не меняют формат, который видит приложение.
+/// * `write_frames`/`read_frames` блокируются на событии устройства (как `snd_pcm_*i`
+///   в ALSA) вместо опроса со сном.
 pub struct WasapiBackend<S: Sample> {
     client: *mut IAudioClient,
     render_client: AtomicPtr<IAudioRenderClient>,
     capture_client: AtomicPtr<IAudioCaptureClient>,
     device: *mut IMMDevice,
+    event: *mut c_void,
     direction: StreamDirection,
     buffer_size_frames: u32,
     channels: u16,
     sample_rate: u32,
-    bits_per_sample: u16,
+    /// Хвост пакета захвата, не поместившийся в буфер вызывающего.
+    carry: Mutex<Option<CarryBuf<S>>>,
     _phantom: PhantomData<S>,
 }
 
@@ -50,160 +51,54 @@ impl<S: Sample> WasapiBackend<S> {
             render_client: AtomicPtr::new(ptr::null_mut()),
             capture_client: AtomicPtr::new(ptr::null_mut()),
             device: ptr::null_mut(),
+            event: ptr::null_mut(),
             direction: StreamDirection::Playback,
             buffer_size_frames: 0,
             channels: 0,
             sample_rate: 0,
-            bits_per_sample: 0,
+            carry: Mutex::new(None),
             _phantom: PhantomData,
         })
     }
 
-    unsafe fn get_default_device(direction: StreamDirection) -> Result<*mut IMMDevice> {
-        let mut enumerator: *mut IMMDeviceEnumerator = ptr::null_mut();
-        let hr = unsafe {
-            CoCreateInstance(
-                &CLSID_MMDeviceEnumerator,
-                ptr::null_mut(),
-                CLSCTX_INPROC_SERVER,
-                &IID_IMMDeviceEnumerator,
-                &mut enumerator as *mut *mut _ as *mut *mut c_void,
-            )
+    fn requested_format(config: &AudioConfig) -> Result<WAVEFORMATEX> {
+        let (tag, bits) = match S::sample_format() {
+            SampleFormat::FloatLe => (3u16, 32u16),
+            SampleFormat::S16Le => (1u16, 16u16),
+            SampleFormat::S16Be => return Err(Error::InvalidConfig),
         };
-
-        if hr < 0 || enumerator.is_null() {
-            error!("Failed to create MMDeviceEnumerator: {}", hr);
-            return Err(Error::from_windows(hr));
-        }
-
-        let mut device: *mut IMMDevice = ptr::null_mut();
-        let flow = match direction {
-            StreamDirection::Playback => EDataFlow::eRender,
-            StreamDirection::Capture => EDataFlow::eCapture,
-        };
-
-        let hr = unsafe {
-            IMMDeviceEnumerator_GetDefaultAudioEndpoint(
-                enumerator,
-                flow,
-                ERole::eConsole,
-                &mut device,
-            )
-        };
-
-        unsafe { com_release(enumerator as *mut c_void) };
-
-        if hr < 0 || device.is_null() {
-            error!("Failed to get default audio endpoint: {}", hr);
-            return Err(Error::from_windows(hr));
-        }
-
-        Ok(device)
+        let ch = config.channels.as_u16();
+        let bytes = bits / 8;
+        Ok(WAVEFORMATEX {
+            wFormatTag: tag,
+            nChannels: ch,
+            nSamplesPerSec: config.sample_rate,
+            nAvgBytesPerSec: config.sample_rate * ch as u32 * bytes as u32,
+            nBlockAlign: ch * bytes,
+            wBitsPerSample: bits,
+            cbSize: 0,
+        })
     }
 
-    unsafe fn activate_audio_client(device: *mut IMMDevice) -> Result<*mut IAudioClient> {
-        if device.is_null() {
-            return Err(Error::InvalidConfig);
+    fn wait_event(&self) {
+        if !self.event.is_null() {
+            // SAFETY: event — валидный event-handle, созданный в configure.
+            unsafe { WaitForSingleObject(self.event, WAIT_MS) };
         }
-
-        let mut client: *mut IAudioClient = ptr::null_mut();
-        let hr = unsafe {
-            IMMDevice_Activate(
-                device,
-                &IID_IAudioClient,
-                CLSCTX_INPROC_SERVER,
-                ptr::null_mut(),
-                &mut client as *mut *mut _ as *mut *mut c_void,
-            )
-        };
-
-        if hr < 0 || client.is_null() {
-            error!("Failed to activate audio client: {}", hr);
-            return Err(Error::from_windows(hr));
-        }
-
-        Ok(client)
     }
 
-    unsafe fn find_best_format(&self, requested: &WAVEFORMATEX) -> Result<WAVEFORMATEX> {
-        if self.client.is_null() {
-            return Err(Error::InvalidConfig);
+    fn padding(&self) -> Result<u32> {
+        let mut padding: u32 = 0;
+        // SAFETY: client инициализирован в configure.
+        let hr = unsafe { IAudioClient_GetCurrentPadding(self.client, &mut padding) };
+        if hr < 0 {
+            return Err(Error::from_windows(hr));
         }
+        Ok(padding)
+    }
 
-        // Try exact format first
-        let mut closest: *mut WAVEFORMATEX = ptr::null_mut();
-        let hr = unsafe {
-            IAudioClient_IsFormatSupported(
-                self.client,
-                AUDCLNT_SHAREMODE_SHARED,
-                requested,
-                &mut closest,
-            )
-        };
-
-        if hr == 0 {
-            // Exact match
-            return Ok(requested.clone());
-        } else if hr == 1 && !closest.is_null() {
-            // Closest match available
-            let format = (unsafe { *closest }).clone();
-            unsafe { CoTaskMemFree(closest as *mut c_void) };
-            return Ok(format);
-        }
-
-        // Try common formats
-        let common_formats = [
-            (2, 48000, 16),
-            (2, 44100, 16),
-            (2, 48000, 24),
-            (2, 44100, 24),
-            (1, 48000, 16),
-            (1, 44100, 16),
-            (2, 48000, 32),
-            (2, 44100, 32),
-        ];
-
-        for (ch, rate, bits) in common_formats {
-            let bytes = (bits / 8) as u32;
-            let test_format = WAVEFORMATEX {
-                wFormatTag: if bits == 32 { 3 } else { 1 },
-                nChannels: ch,
-                nSamplesPerSec: rate,
-                nAvgBytesPerSec: rate * ch as u32 * bytes,
-                nBlockAlign: ch * bytes as u16,
-                wBitsPerSample: bits,
-                cbSize: 0,
-            };
-
-            let mut closest_match: *mut WAVEFORMATEX = ptr::null_mut();
-            let hr = unsafe {
-                IAudioClient_IsFormatSupported(
-                    self.client,
-                    AUDCLNT_SHAREMODE_SHARED,
-                    &test_format,
-                    &mut closest_match,
-                )
-            };
-
-            if hr == 0 {
-                return Ok(test_format);
-            } else if hr == 1 && !closest_match.is_null() {
-                let format = (unsafe { *closest_match }).clone();
-                unsafe { CoTaskMemFree(closest_match as *mut c_void) };
-                return Ok(format);
-            }
-        }
-
-        // Fallback to mix format
-        let mut mix_format: *mut WAVEFORMATEX = ptr::null_mut();
-        let hr = unsafe { IAudioClient_GetMixFormat(self.client, &mut mix_format) };
-        if hr >= 0 && !mix_format.is_null() {
-            let format = (unsafe { *mix_format }).clone();
-            unsafe { CoTaskMemFree(mix_format as *mut c_void) };
-            return Ok(format);
-        }
-
-        Err(Error::InvalidConfig)
+    fn lock_carry(&self) -> std::sync::MutexGuard<'_, Option<CarryBuf<S>>> {
+        self.carry.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     unsafe fn enumerate_formats(&self) -> Result<Vec<AudioFormatInfo>> {
@@ -307,124 +202,134 @@ impl<S: Sample> WasapiBackend<S> {
 }
 
 impl<S: Sample> Backend<S> for WasapiBackend<S> {
-    fn open(_name: &str, direction: StreamDirection) -> Result<Self> {
-        ensure_com_initialized();
-
+    /// `name`: пусто или `"default"` — устройство по умолчанию, иначе идентификатор
+    /// из [`crate::list_devices`].
+    fn open(name: &str, direction: StreamDirection) -> Result<Self> {
         let mut backend = Self::new()?;
         backend.direction = direction;
 
-        unsafe {
-            backend.device = Self::get_default_device(direction)?;
-            backend.client = Self::activate_audio_client(backend.device)?;
+        let enumerator = create_enumerator()?;
+        let device = if name.is_empty() || name == "default" {
+            default_endpoint(&enumerator, direction)?
+        } else {
+            endpoint_by_id(&enumerator, name)?
+        };
+
+        let mut client: *mut IAudioClient = ptr::null_mut();
+        // SAFETY: device валиден.
+        let hr = unsafe {
+            IMMDevice_Activate(
+                device.as_ptr(),
+                &IID_IAudioClient,
+                CLSCTX_INPROC_SERVER,
+                ptr::null_mut(),
+                &mut client as *mut *mut _ as *mut *mut c_void,
+            )
+        };
+        if hr < 0 || client.is_null() {
+            error!("Failed to activate audio client: {}", hr);
+            return Err(Error::from_windows(hr));
         }
+        backend.client = client;
+        backend.device = device.into_raw();
 
         info!("✅ WASAPI device opened for {:?}", direction);
         Ok(backend)
     }
 
     fn configure(&mut self, config: &AudioConfig) -> Result<()> {
+        if self.client.is_null() {
+            return Err(Error::InvalidConfig);
+        }
+        let requested = Self::requested_format(config)?;
+        let buffer_duration = (config.latency as u64) * 10;
+        let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+            | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+            | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+
+        // SAFETY: client валиден, requested — корректная WAVEFORMATEX.
         unsafe {
-            if self.client.is_null() {
-                return Err(Error::InvalidConfig);
-            }
-
-            // Create requested format
-            let bytes_per_sample = S::sample_format().bytes_per_sample() as u32;
-            let requested = WAVEFORMATEX {
-                wFormatTag: if bytes_per_sample == 4 { 3 } else { 1 },
-                nChannels: config.channels.as_u16(),
-                nSamplesPerSec: config.sample_rate,
-                nAvgBytesPerSec: config.sample_rate * config.channels as u32 * bytes_per_sample,
-                nBlockAlign: config.channels.as_u16() * bytes_per_sample as u16,
-                wBitsPerSample: (bytes_per_sample * 8) as u16,
-                cbSize: 0,
-            };
-
-            // Find supported format
-            let actual_format = self.find_best_format(&requested)?;
-
-            // Convert latency: microseconds -> 100-nanosecond units
-            let buffer_duration = (config.latency as u64) * 10;
-
-            // Initialize client
             let hr = IAudioClient_Initialize(
                 self.client,
                 AUDCLNT_SHAREMODE_SHARED,
-                0,
+                flags,
                 buffer_duration,
                 0,
-                &actual_format,
+                &requested,
                 ptr::null(),
             );
-
             if hr < 0 {
                 error!("IAudioClient_Initialize failed: {}", hr);
                 return Err(Error::from_windows(hr));
             }
 
-            // Get buffer size
             let mut buffer_size: u32 = 0;
             let hr = IAudioClient_GetBufferSize(self.client, &mut buffer_size);
             if hr < 0 {
                 error!("IAudioClient_GetBufferSize failed: {}", hr);
                 return Err(Error::from_windows(hr));
             }
+            self.buffer_size_frames = buffer_size;
+            self.channels = requested.nChannels;
+            self.sample_rate = requested.nSamplesPerSec;
 
-            // Store configuration
-            let self_mut = self as *const Self as *mut Self;
-            (*self_mut).buffer_size_frames = buffer_size;
-            (*self_mut).channels = actual_format.nChannels;
-            (*self_mut).sample_rate = actual_format.nSamplesPerSec;
-            (*self_mut).bits_per_sample = actual_format.wBitsPerSample;
+            if self.event.is_null() {
+                self.event = CreateEventW(ptr::null_mut(), 0, 0, ptr::null());
+                if self.event.is_null() {
+                    return Err(Error::InvalidConfig);
+                }
+            }
+            let hr = IAudioClient_SetEventHandle(self.client, self.event);
+            if hr < 0 {
+                error!("IAudioClient_SetEventHandle failed: {}", hr);
+                return Err(Error::from_windows(hr));
+            }
 
-            // Get service interface
             match self.direction {
                 StreamDirection::Playback => {
-                    let mut render_client: *mut IAudioRenderClient = ptr::null_mut();
+                    let mut rc: *mut IAudioRenderClient = ptr::null_mut();
                     let hr = IAudioClient_GetService(
                         self.client,
                         &IID_IAudioRenderClient,
-                        &mut render_client as *mut *mut _ as *mut *mut c_void,
+                        &mut rc as *mut *mut _ as *mut *mut c_void,
                     );
-                    if hr < 0 || render_client.is_null() {
+                    if hr < 0 || rc.is_null() {
                         error!("Failed to get IAudioRenderClient: {}", hr);
                         return Err(Error::from_windows(hr));
                     }
-                    self.render_client.store(render_client, Ordering::SeqCst);
+                    self.render_client.store(rc, Ordering::SeqCst);
                 }
                 StreamDirection::Capture => {
-                    let mut capture_client: *mut IAudioCaptureClient = ptr::null_mut();
+                    let mut cc: *mut IAudioCaptureClient = ptr::null_mut();
                     let hr = IAudioClient_GetService(
                         self.client,
                         &IID_IAudioCaptureClient,
-                        &mut capture_client as *mut *mut _ as *mut *mut c_void,
+                        &mut cc as *mut *mut _ as *mut *mut c_void,
                     );
-                    if hr < 0 || capture_client.is_null() {
+                    if hr < 0 || cc.is_null() {
                         error!("Failed to get IAudioCaptureClient: {}", hr);
                         return Err(Error::from_windows(hr));
                     }
-                    self.capture_client.store(capture_client, Ordering::SeqCst);
+                    self.capture_client.store(cc, Ordering::SeqCst);
+                    *self.lock_carry() = Some(CarryBuf::new(
+                        buffer_size as usize,
+                        requested.nChannels as usize,
+                    ));
                 }
             }
 
-            // Start the stream
             let hr = IAudioClient_Start(self.client);
             if hr < 0 {
                 error!("IAudioClient_Start failed: {}", hr);
                 return Err(Error::from_windows(hr));
             }
-
-            debug!(
-                "Configured: {}Hz, {}ch, {}bit, buffer={} frames, latency={}us",
-                actual_format.nSamplesPerSec,
-                actual_format.nChannels,
-                actual_format.wBitsPerSample,
-                buffer_size,
-                config.latency
-            );
-
-            Ok(())
         }
+
+        debug!(
+            "Configured (event-driven, autoconvert): {}Hz, {}ch, buffer={} frames, latency={}us",
+            self.sample_rate, self.channels, self.buffer_size_frames, config.latency
+        );
+        Ok(())
     }
 
     fn supported_formats(&self) -> Result<Vec<AudioFormatInfo>> {
@@ -438,114 +343,141 @@ impl<S: Sample> Backend<S> for WasapiBackend<S> {
 
     #[inline(never)]
     fn write_frames(&mut self, buffer: &[S], channels: Channels) -> Result<usize> {
+        let render_client = self.render_client.load(Ordering::SeqCst);
+        if render_client.is_null() {
+            return Err(Error::InvalidConfig);
+        }
+        let ch = channels.as_usize();
+        let frames_needed = buffer.len() / ch;
+        if frames_needed == 0 {
+            return Ok(0);
+        }
+
+        let mut available = self.buffer_size_frames.saturating_sub(self.padding()?);
+        if available == 0 {
+            // Буфер полон: ждём, пока движок заберёт период (блокировка как у snd_pcm_writei).
+            self.wait_event();
+            available = self.buffer_size_frames.saturating_sub(self.padding()?);
+            if available == 0 {
+                return Ok(0);
+            }
+        }
+        let frames_to_write = (frames_needed as u32).min(available);
+
+        // SAFETY: render_client инициализирован; копируем ровно frames_to_write кадров формата S.
         unsafe {
-            let render_client = self.render_client.load(Ordering::SeqCst);
-            if render_client.is_null() {
-                return Err(Error::InvalidConfig);
-            }
-
-            let frames_needed = buffer.len() / channels as usize;
-            if frames_needed == 0 {
-                return Ok(0);
-            }
-
-            let mut padding: u32 = 0;
-            let hr = IAudioClient_GetCurrentPadding(self.client, &mut padding);
-            if hr < 0 {
-                return Err(Error::from_windows(hr));
-            }
-
-            let available_frames = self.buffer_size_frames - padding;
-            if available_frames == 0 {
-                return Ok(0);
-            }
-
-            let frames_to_write = (frames_needed as u32).min(available_frames);
-            if frames_to_write == 0 {
-                return Ok(0);
-            }
-
             let mut data: *mut u8 = ptr::null_mut();
             let hr = IAudioRenderClient_GetBuffer(render_client, frames_to_write, &mut data);
-
             if hr < 0 || data.is_null() {
                 return Err(Error::from_windows(hr));
             }
-
-            let bytes_to_copy =
-                frames_to_write as usize * channels as usize * std::mem::size_of::<S>();
-            ptr::copy_nonoverlapping(buffer.as_ptr() as *const u8, data, bytes_to_copy);
-
+            let bytes = frames_to_write as usize * ch * std::mem::size_of::<S>();
+            ptr::copy_nonoverlapping(buffer.as_ptr() as *const u8, data, bytes);
             let hr = IAudioRenderClient_ReleaseBuffer(render_client, frames_to_write, 0);
             if hr < 0 {
                 return Err(Error::from_windows(hr));
             }
-
-            Ok(frames_to_write as usize)
         }
+        Ok(frames_to_write as usize)
     }
 
     #[inline(never)]
     fn read_frames(&self, buffer: &mut [S], channels: Channels) -> Result<usize> {
-        unsafe {
-            let capture_client = self.capture_client.load(Ordering::SeqCst);
-            if capture_client.is_null() {
-                return Err(Error::InvalidConfig);
-            }
-
-            let mut data: *mut u8 = ptr::null_mut();
-            let mut frames_available: u32 = 0;
-            let mut flags: u32 = 0;
-
-            let hr = IAudioCaptureClient_GetBuffer(
-                capture_client,
-                &mut data,
-                &mut frames_available,
-                &mut flags,
-                ptr::null_mut(),
-                ptr::null_mut(),
-            );
-
-            if hr < 0 || frames_available == 0 || data.is_null() {
-                return Ok(0);
-            }
-
-            let max_frames = buffer.len() / channels as usize;
-            let frames_to_read = (frames_available as usize).min(max_frames);
-
-            if frames_to_read > 0 {
-                let bytes_to_copy = frames_to_read * channels as usize * std::mem::size_of::<S>();
-                ptr::copy_nonoverlapping(data, buffer.as_mut_ptr() as *mut u8, bytes_to_copy);
-            }
-
-            let hr = IAudioCaptureClient_ReleaseBuffer(capture_client, frames_available);
-            if hr < 0 {
-                return Err(Error::from_windows(hr));
-            }
-
-            Ok(frames_to_read)
+        let capture_client = self.capture_client.load(Ordering::SeqCst);
+        if capture_client.is_null() {
+            return Err(Error::InvalidConfig);
         }
-    }
+        let ch = channels.as_usize();
+        let max_frames = buffer.len() / ch;
+        if max_frames == 0 {
+            return Ok(0);
+        }
 
-    fn reset(&mut self) -> Result<()> {
-        unsafe {
-            if !self.client.is_null() {
-                let hr = IAudioClient_Reset(self.client);
+        // Сначала отдаём остаток предыдущего пакета (раньше он терялся).
+        if let Some(carry) = self.lock_carry().as_mut()
+            && !carry.is_empty()
+        {
+            return Ok(carry.take(buffer));
+        }
+
+        for attempt in 0..2 {
+            // SAFETY: capture_client инициализирован в configure.
+            unsafe {
+                let mut data: *mut u8 = ptr::null_mut();
+                let mut frames_available: u32 = 0;
+                let mut flags: u32 = 0;
+                let hr = IAudioCaptureClient_GetBuffer(
+                    capture_client,
+                    &mut data,
+                    &mut frames_available,
+                    &mut flags,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                );
                 if hr < 0 {
                     return Err(Error::from_windows(hr));
                 }
+                if hr == AUDCLNT_S_BUFFER_EMPTY || frames_available == 0 || data.is_null() {
+                    // Пакета нет: один раз ждём событие устройства, затем сдаёмся.
+                    if attempt == 0 {
+                        self.wait_event();
+                        continue;
+                    }
+                    return Ok(0);
+                }
+
+                let frames = frames_available as usize;
+                let n = frames.min(max_frames);
+                let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT != 0;
+                if silent {
+                    buffer[..n * ch].fill(S::ZERO);
+                } else {
+                    ptr::copy_nonoverlapping(
+                        data,
+                        buffer.as_mut_ptr() as *mut u8,
+                        n * ch * std::mem::size_of::<S>(),
+                    );
+                }
+                if frames > n
+                    && let Some(carry) = self.lock_carry().as_mut()
+                {
+                    if silent {
+                        carry.stash_silence(frames - n);
+                    } else {
+                        carry.stash_raw(data.add(n * ch * std::mem::size_of::<S>()), frames - n);
+                    }
+                }
+
+                let hr = IAudioCaptureClient_ReleaseBuffer(capture_client, frames_available);
+                if hr < 0 {
+                    return Err(Error::from_windows(hr));
+                }
+                return Ok(n);
             }
+        }
+        Ok(0)
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        if !self.client.is_null() {
+            // SAFETY: client валиден.
+            let hr = unsafe { IAudioClient_Reset(self.client) };
+            if hr < 0 {
+                return Err(Error::from_windows(hr));
+            }
+        }
+        if let Some(carry) = self.lock_carry().as_mut() {
+            carry.stash_silence(0);
         }
         Ok(())
     }
 
     fn close(&mut self) -> Result<()> {
-        unsafe {
-            if !self.client.is_null() {
-                let hr = IAudioClient_Stop(self.client);
-                if hr < 0 {
-                    return Err(Error::from_windows(hr));
-                }
+        if !self.client.is_null() {
+            // SAFETY: client валиден.
+            let hr = unsafe { IAudioClient_Stop(self.client) };
+            if hr < 0 {
+                return Err(Error::from_windows(hr));
             }
         }
         Ok(())
@@ -554,31 +486,30 @@ impl<S: Sample> Backend<S> for WasapiBackend<S> {
 
 impl<S: Sample> Drop for WasapiBackend<S> {
     fn drop(&mut self) {
+        // SAFETY: каждый указатель либо null, либо принадлежит нам; освобождаем по одному разу.
         unsafe {
             if !self.client.is_null() {
                 IAudioClient_Stop(self.client);
             }
-
-            let render_client = self.render_client.load(Ordering::SeqCst);
-            if !render_client.is_null() {
-                com_release(render_client as *mut c_void);
-                self.render_client.store(ptr::null_mut(), Ordering::SeqCst);
+            let rc = self.render_client.swap(ptr::null_mut(), Ordering::SeqCst);
+            if !rc.is_null() {
+                com_release(rc as *mut c_void);
             }
-
-            let capture_client = self.capture_client.load(Ordering::SeqCst);
-            if !capture_client.is_null() {
-                com_release(capture_client as *mut c_void);
-                self.capture_client.store(ptr::null_mut(), Ordering::SeqCst);
+            let cc = self.capture_client.swap(ptr::null_mut(), Ordering::SeqCst);
+            if !cc.is_null() {
+                com_release(cc as *mut c_void);
             }
-
             if !self.client.is_null() {
                 com_release(self.client as *mut c_void);
                 self.client = ptr::null_mut();
             }
-
             if !self.device.is_null() {
                 com_release(self.device as *mut c_void);
                 self.device = ptr::null_mut();
+            }
+            if !self.event.is_null() {
+                CloseHandle(self.event);
+                self.event = ptr::null_mut();
             }
         }
     }

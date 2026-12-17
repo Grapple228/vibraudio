@@ -351,7 +351,12 @@ mod tests {
             let dropped = Arc::clone(&mock.dropped);
             let cfg = AudioConfig::new(48_000, Channels::Stereo, 10_000);
             let mut sp = Speakers::<f32>::new(cfg).unwrap();
-            sp.start_with(mock, rx, ThreadConfig::default()).unwrap();
+            let info = sp.start_with(mock, rx, ThreadConfig::default()).unwrap();
+            assert_eq!(
+                (info.sample_rate, info.channels),
+                (48_000, Channels::Stereo)
+            );
+            assert!(info.device.is_none() && !info.converted);
             assert!(wait_until(|| calls.load(Ordering::SeqCst) > 0));
             drop(sp); // Drop -> stop -> join
             assert!(

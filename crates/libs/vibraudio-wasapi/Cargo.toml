@@ -21,6 +21,7 @@ workspace = true
 [dependencies]
 # -- App Libs
 vibraudio-core = { path = "../../libs/vibraudio-core" }
+vibraudio-rt = { path = "../../libs/vibraudio-rt" }
 # -- Tracing
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

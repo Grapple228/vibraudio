@@ -628,3 +628,24 @@ impl Drop for WebStream {
 // JS-объекты живут в потоке, создавшем поток; как и `WebBackend`, помечаем Send,
 // чтобы `Speakers`/`Mic` можно было хранить в общих структурах.
 unsafe impl Send for WebStream {}
+
+/// Устройство «по умолчанию» для WebAudio. Браузер не раскрывает список устройств
+/// без разрешения, поэтому: вывод — число каналов назначения контекста, ввод — mono
+/// (реальное число каналов микрофона до `getUserMedia` неизвестно).
+pub async fn default_device(direction: StreamDirection) -> Result<vibraudio_core::DeviceInfo> {
+    let ctx = get_shared_ctx().await?;
+    let channels = match direction {
+        StreamDirection::Playback => (ctx.destination().max_channel_count() as u16).clamp(1, 2),
+        StreamDirection::Capture => 1,
+    };
+    Ok(vibraudio_core::DeviceInfo {
+        id: "default".to_string(),
+        name: "default (WebAudio)".to_string(),
+        direction,
+        is_default: true,
+        native: vibraudio_core::NativeFormat {
+            sample_rate: ctx.sample_rate() as u32,
+            channels,
+        },
+    })
+}

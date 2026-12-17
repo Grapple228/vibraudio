@@ -19,6 +19,9 @@ pub struct AlsaBackend<S: Sample> {
 
 pub const FRAMES: usize = 128;
 
+/// Сколько раз подряд пытаемся восстановить поток после xrun в одном write.
+const MAX_RECOVERIES: u32 = 8;
+
 impl<S: Sample> Backend<S> for AlsaBackend<S> {
     fn open(name: &str, direction: StreamDirection) -> Result<Self> {
         let c_name = CString::new(name).map_err(|_| Error::DeviceNotFound)?;
@@ -82,6 +85,8 @@ impl<S: Sample> Backend<S> for AlsaBackend<S> {
     fn write_frames(&mut self, buffer: &[S], channels: Channels) -> Result<usize> {
         let frames = buffer.len() / channels.as_usize();
         let mut written = 0;
+        // Ограничение попыток восстановления: раньше цикл мог крутиться бесконечно.
+        let mut recoveries = 0u32;
 
         while written < frames {
             let remaining = frames - written;
@@ -99,8 +104,13 @@ impl<S: Sample> Backend<S> for AlsaBackend<S> {
                 let recovered =
                     unsafe { crate::ffi::snd_pcm_recover(self.handle, result as i32, 1) };
 
-                if recovered < 0 {
-                    return Err(Error::from_alsa(recovered));
+                recoveries += 1;
+                if recovered < 0 || recoveries > MAX_RECOVERIES {
+                    return Err(Error::from_alsa(if recovered < 0 {
+                        recovered
+                    } else {
+                        result as i32
+                    }));
                 }
 
                 continue;
@@ -142,10 +152,15 @@ impl<S: Sample> Backend<S> for AlsaBackend<S> {
     }
 
     fn close(&mut self) -> Result<()> {
+        // Идемпотентно: повторный close (явный + Drop) не должен закрывать хэндл дважды.
+        if self.handle.is_null() {
+            return Ok(());
+        }
         unsafe {
             ffi::snd_pcm_drain(self.handle);
             ffi::snd_pcm_close(self.handle);
         }
+        self.handle = std::ptr::null_mut();
         Ok(())
     }
 }

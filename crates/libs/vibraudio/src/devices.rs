@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use vibraudio_core::AudioConfig;
 use vibraudio_core::StreamDirection;
 use vibraudio_core::sample::Sample;
-use vibraudio_core::{Error, Result};
+use vibraudio_core::{Error, Result, StreamInfo};
 use vibraudio_ringbuffer::{BufferReader, BufferWriter};
 use vibraudio_ringbuffer::{Consumer, Producer};
 use vibraudio_rt::{StreamStats, StreamStatsSnapshot};
@@ -156,12 +156,31 @@ impl<S: Sample> Speakers<S> {
     /// `async` на всех платформах: на web нужны AudioContext/worklet, на native
     /// внутри нет ожиданий. Вызов одинаков везде: `speakers.start(rx, cfg).await?`.
     #[cfg(not(target_arch = "wasm32"))]
-    pub async fn start(&mut self, rx: Consumer<S>, cfg: ThreadConfig) -> Result<()> {
+    pub async fn start(&mut self, rx: Consumer<S>, cfg: ThreadConfig) -> Result<StreamInfo> {
+        self.start_on("default", rx, cfg).await
+    }
+
+    /// Как [`Speakers::start`], но на конкретном устройстве (`"default"` или `DeviceInfo::id`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn start_on(
+        &mut self,
+        device: &str,
+        rx: Consumer<S>,
+        cfg: ThreadConfig,
+    ) -> Result<StreamInfo> {
         use vibraudio_core::Backend;
 
-        let mut backend = DefaultBackend::<S>::open("default", StreamDirection::Playback)?;
+        let mut backend = DefaultBackend::<S>::open(device, StreamDirection::Playback)?;
         backend.configure(&self.config)?;
-        self.start_with(backend, rx, cfg)
+        let info = self.start_with(backend, rx, cfg)?;
+        Ok(self.with_device(info, device).await)
+    }
+
+    /// Дополнить `StreamInfo` описанием устройства (best-effort: ошибка опроса не фатальна).
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn with_device(&self, info: StreamInfo, device: &str) -> StreamInfo {
+        let dev = crate::discovery::find_device(StreamDirection::Playback, device).await;
+        StreamInfo::new(info.sample_rate, info.channels, dev)
     }
 
     /// Запуск воспроизведения на уже настроенном бэкенде (тесты, симуляторы).
@@ -172,7 +191,7 @@ impl<S: Sample> Speakers<S> {
         backend: B,
         rx: Consumer<S>,
         cfg: ThreadConfig,
-    ) -> Result<()> {
+    ) -> Result<StreamInfo> {
         let channels = self.config.channels;
         if rx.stride() != channels.as_usize() {
             return Err(Error::InvalidConfig);
@@ -207,7 +226,11 @@ impl<S: Sample> Speakers<S> {
         match spawned {
             Ok(handle) => {
                 self.handle = Some(handle);
-                Ok(())
+                Ok(StreamInfo::new(
+                    self.config.sample_rate,
+                    self.config.channels,
+                    None,
+                ))
             }
             Err(e) => {
                 self.running.store(false, Ordering::SeqCst);
@@ -384,12 +407,25 @@ impl<S: Sample> Mic<S> {
 
     /// Запуск захвата с дефолтного устройства (async на всех платформах, см. `Speakers::start`) (кольцо в кадрах).
     #[cfg(not(target_arch = "wasm32"))]
-    pub async fn start(&mut self, tx: Producer<S>, cfg: ThreadConfig) -> Result<()> {
+    pub async fn start(&mut self, tx: Producer<S>, cfg: ThreadConfig) -> Result<StreamInfo> {
+        self.start_on("default", tx, cfg).await
+    }
+
+    /// Как [`Mic::start`], но на конкретном устройстве (`"default"` или `DeviceInfo::id`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn start_on(
+        &mut self,
+        device: &str,
+        tx: Producer<S>,
+        cfg: ThreadConfig,
+    ) -> Result<StreamInfo> {
         use vibraudio_core::Backend;
 
-        let mut backend = DefaultBackend::<S>::open("default", StreamDirection::Capture)?;
+        let mut backend = DefaultBackend::<S>::open(device, StreamDirection::Capture)?;
         backend.configure(&self.config)?;
-        self.start_with(backend, tx, cfg)
+        let info = self.start_with(backend, tx, cfg)?;
+        let dev = crate::discovery::find_device(StreamDirection::Capture, device).await;
+        Ok(StreamInfo::new(info.sample_rate, info.channels, dev))
     }
 
     /// Запуск захвата на уже настроенном бэкенде (тесты, симуляторы).
@@ -400,7 +436,7 @@ impl<S: Sample> Mic<S> {
         backend: B,
         tx: Producer<S>,
         cfg: ThreadConfig,
-    ) -> Result<()> {
+    ) -> Result<StreamInfo> {
         let channels = self.config.channels;
         if tx.stride() != channels.as_usize() {
             return Err(Error::InvalidConfig);
@@ -435,7 +471,11 @@ impl<S: Sample> Mic<S> {
         match spawned {
             Ok(handle) => {
                 self.handle = Some(handle);
-                Ok(())
+                Ok(StreamInfo::new(
+                    self.config.sample_rate,
+                    self.config.channels,
+                    None,
+                ))
             }
             Err(e) => {
                 self.running.store(false, Ordering::SeqCst);
@@ -529,7 +569,20 @@ impl<S: Sample> Mic<S> {
 /// Одновременно поддерживается один поток воспроизведения и один захвата.
 #[cfg(target_arch = "wasm32")]
 impl Speakers<f32> {
-    pub async fn start(&mut self, rx: Consumer<f32>, _cfg: ThreadConfig) -> Result<()> {
+    pub async fn start(&mut self, rx: Consumer<f32>, cfg: ThreadConfig) -> Result<StreamInfo> {
+        self.start_on("default", rx, cfg).await
+    }
+
+    /// Web поддерживает только устройство по умолчанию.
+    pub async fn start_on(
+        &mut self,
+        device: &str,
+        rx: Consumer<f32>,
+        _cfg: ThreadConfig,
+    ) -> Result<StreamInfo> {
+        if device != "default" && !device.is_empty() {
+            return Err(Error::DeviceNotFound);
+        }
         if rx.stride() != self.config.channels.as_usize() {
             return Err(Error::InvalidConfig);
         }
@@ -543,7 +596,12 @@ impl Speakers<f32> {
         match vibraudio_web::WebStream::start_playback(bridge).await {
             Ok(stream) => {
                 self.web = Some(stream);
-                Ok(())
+                let dev = crate::discovery::find_device(StreamDirection::Playback, "default").await;
+                Ok(StreamInfo::new(
+                    self.config.sample_rate,
+                    self.config.channels,
+                    dev,
+                ))
             }
             Err(e) => {
                 self.running.store(false, Ordering::SeqCst);
@@ -555,7 +613,20 @@ impl Speakers<f32> {
 
 #[cfg(target_arch = "wasm32")]
 impl Mic<f32> {
-    pub async fn start(&mut self, tx: Producer<f32>, _cfg: ThreadConfig) -> Result<()> {
+    pub async fn start(&mut self, tx: Producer<f32>, cfg: ThreadConfig) -> Result<StreamInfo> {
+        self.start_on("default", tx, cfg).await
+    }
+
+    /// Web поддерживает только устройство по умолчанию.
+    pub async fn start_on(
+        &mut self,
+        device: &str,
+        tx: Producer<f32>,
+        _cfg: ThreadConfig,
+    ) -> Result<StreamInfo> {
+        if device != "default" && !device.is_empty() {
+            return Err(Error::DeviceNotFound);
+        }
         if tx.stride() != self.config.channels.as_usize() {
             return Err(Error::InvalidConfig);
         }
@@ -569,7 +640,12 @@ impl Mic<f32> {
         match vibraudio_web::WebStream::start_capture(bridge).await {
             Ok(stream) => {
                 self.web = Some(stream);
-                Ok(())
+                let dev = crate::discovery::find_device(StreamDirection::Capture, "default").await;
+                Ok(StreamInfo::new(
+                    self.config.sample_rate,
+                    self.config.channels,
+                    dev,
+                ))
             }
             Err(e) => {
                 self.running.store(false, Ordering::SeqCst);

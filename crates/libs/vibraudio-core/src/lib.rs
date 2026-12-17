@@ -14,8 +14,10 @@ pub use backend::{Backend, BackendAsync};
 pub use channels::Channels;
 pub use config::AudioConfig;
 pub use config::SampleFormat;
-pub use device::PcmDevice;
-pub use device::StreamDirection;
+pub use device::{
+    ChannelProfile, DeviceInfo, NativeFormat, PcmDevice, StreamDirection, StreamInfo,
+    preferred_channels,
+};
 pub use error::{Error, Result};
 pub use format::{AudioFormatInfo, FormatSelection};
 

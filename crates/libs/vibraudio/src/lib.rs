@@ -10,6 +10,12 @@ pub mod mp3 {
 }
 
 pub mod devices;
+mod discovery;
+
+pub use discovery::{default_device, default_input, default_output, list_devices};
+pub use vibraudio_core::{
+    ChannelProfile, DeviceInfo, NativeFormat, StreamDirection, StreamInfo, preferred_channels,
+};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod io_loops;

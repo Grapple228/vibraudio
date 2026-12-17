@@ -1,9 +1,12 @@
 mod backend;
+mod com;
+mod devices;
 mod error;
 pub mod ffi;
 
 pub use backend::FRAMES;
 pub use backend::WasapiBackend;
+pub use devices::{default_device, list_devices};
 
 #[cfg(target_os = "windows")]
 #[unsafe(no_mangle)]
