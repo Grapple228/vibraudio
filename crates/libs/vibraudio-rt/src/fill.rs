@@ -43,13 +43,31 @@ impl PlaybackFill {
         ch: usize,
         stats: &StreamStats,
     ) -> usize {
-        debug_assert!(ch == 1 || ch == 2);
         let ch = ch.clamp(1, MAX_CH);
         let frames = out.len() / ch;
         if frames == 0 {
             return 0;
         }
         let got = rx.pop(&mut out[..frames * ch]);
+        if self.finish_block(out, ch, got) {
+            stats.underrun_blocks.fetch_add(1, Ordering::Relaxed);
+        }
+        got
+    }
+
+    /// Применить политику underrun к блоку, в котором первые `got` кадров — реальный звук,
+    /// а остальное не определено (будет перезаписано). Используется и без кольца:
+    /// источниками кадров, которые копируют данные сами (`PlaybackSink`).
+    ///
+    /// Возвращает `true`, если блок неполный (underrun).
+    pub fn finish_block<S: Sample>(&mut self, out: &mut [S], ch: usize, got: usize) -> bool {
+        debug_assert!(ch == 1 || ch == 2);
+        let ch = ch.clamp(1, MAX_CH);
+        let frames = out.len() / ch;
+        if frames == 0 {
+            return false;
+        }
+        let got = got.min(frames);
 
         // Вход после тишины: плавное нарастание первых кадров реальных данных.
         if got > 0 && self.silent {
@@ -59,16 +77,15 @@ impl PlaybackFill {
         if got == frames {
             self.silent = false;
             self.remember(out, ch, frames);
-            return got;
+            return false;
         }
 
         // Underrun.
-        stats.underrun_blocks.fetch_add(1, Ordering::Relaxed);
         let rem = frames - got;
 
         if got == 0 && self.silent {
             out[..frames * ch].fill(S::ZERO);
-            return 0;
+            return true;
         }
 
         // Затухание от последнего реального кадра (текущего блока или прошлого).
@@ -89,7 +106,7 @@ impl PlaybackFill {
         }
         self.silent = true;
         self.last = [0.0; MAX_CH];
-        got
+        true
     }
 
     fn remember<S: Sample>(&mut self, out: &[S], ch: usize, frames: usize) {
@@ -242,5 +259,23 @@ mod tests {
         assert_eq!(s.overrun_frames, 2);
         let mut o = [0.0f32; 8];
         assert_eq!(rx.pop(&mut o), 4);
+    }
+
+    #[test]
+    fn finish_block_matches_fill_for_external_sources() {
+        // Источник без кольца: 40 реальных кадров из 64, затем возврат данных.
+        let mut fill = PlaybackFill::new();
+        let mut warm = vec![0.6f32; 64];
+        assert!(!fill.finish_block(&mut warm, 1, 64));
+
+        let mut out = vec![0.6f32; 64];
+        assert!(fill.finish_block(&mut out, 1, 40));
+        assert_eq!(out[39], 0.6);
+        assert!(out[40] > 0.0 && out[40] <= 0.6);
+        assert_eq!(out[63], 0.0);
+
+        let mut back = vec![0.6f32; 64];
+        assert!(!fill.finish_block(&mut back, 1, 64));
+        assert!(back[0] < 0.1 && back[FADE_FRAMES] == 0.6);
     }
 }
