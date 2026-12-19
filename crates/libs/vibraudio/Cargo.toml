@@ -15,6 +15,7 @@ path = "examples/play.rs"
 [features]
 default = []
 mp3 = ["vibraudio-mp3"]
+serde = ["vibraudio-core/serde"]
 
 [lib]
 doctest = false

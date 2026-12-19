@@ -1,6 +1,7 @@
 use crate::Channels;
 
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SampleFormat {
     S16Le,
     S16Be,
@@ -17,6 +18,7 @@ impl SampleFormat {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AudioConfig {
     pub sample_rate: u32,
     pub channels: Channels,

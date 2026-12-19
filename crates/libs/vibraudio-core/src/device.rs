@@ -4,6 +4,7 @@ use crate::{AudioConfig, Channels, Result};
 use std::marker::PhantomData;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum StreamDirection {
     Playback,
     Capture,
@@ -60,6 +61,7 @@ impl<B: Backend<S>, S: Sample> PcmDevice<B, S> {
 /// Родной формат устройства (то, что ОС считает его основным режимом).
 /// `channels` — реальное число каналов железа (может быть > 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct NativeFormat {
     pub sample_rate: u32,
     pub channels: u16,
@@ -67,6 +69,7 @@ pub struct NativeFormat {
 
 /// Для чего используется поток: от этого зависит выбор числа каналов.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ChannelProfile {
     /// Речь: на захвате всегда mono (дешевле кодировать и передавать).
     Voice,
@@ -101,6 +104,7 @@ pub const fn preferred_channels(
 
 /// Описание устройства ввода/вывода.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DeviceInfo {
     /// Стабильный идентификатор платформы (для выбора конкретного устройства).
     pub id: String,
@@ -120,6 +124,7 @@ impl DeviceInfo {
 
 /// Итог запуска потока: что реально получено.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct StreamInfo {
     pub sample_rate: u32,
     pub channels: Channels,

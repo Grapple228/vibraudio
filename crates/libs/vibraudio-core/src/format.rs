@@ -4,6 +4,7 @@ use crate::{AudioConfig, Channels};
 
 /// Информация о поддерживаемом аудиоформате
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AudioFormatInfo {
     pub channels: Channels,
     pub sample_rate: u32,
@@ -70,6 +71,7 @@ impl std::fmt::Display for AudioFormatInfo {
 
 /// Параметры для выбора формата
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FormatSelection {
     /// Предпочитаемый формат (если None - используется системный по умолчанию)
     pub preferred: Option<AudioFormatInfo>,
