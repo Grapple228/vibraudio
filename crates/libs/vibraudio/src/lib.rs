@@ -19,7 +19,7 @@ pub use vibraudio_core::{
 
 #[cfg(not(target_arch = "wasm32"))]
 mod io_loops;
-pub use vibraudio_rt::{PlaybackFill, StreamStats, StreamStatsSnapshot};
+pub use vibraudio_rt::{PlaybackFill, Slot, SlotRun, StreamStats, StreamStatsSnapshot};
 
 #[doc = "hidden"]
 pub mod ringbuffer {

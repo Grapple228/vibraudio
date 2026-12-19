@@ -50,6 +50,15 @@ impl<T> Slot<T> {
         Ok(())
     }
 
+    /// Атомарно подменить состояние: RT-сторона не видит «пустого» окна между старым и новым.
+    /// Старое состояние дропается здесь, на управляющем потоке. `Err`, если слот не удалось
+    /// захватить за лимит спинов (новое состояние в этом случае дропается, слот не меняется).
+    pub fn replace(&self, value: T) -> Result<Option<T>> {
+        let old = self.control(|slot| slot.replace(value))?;
+        self.closed.store(false, Ordering::Release);
+        Ok(old)
+    }
+
     /// Закрыть слот и освободить состояние. Закрытие мгновенное; состояние
     /// дропается здесь (на управляющем потоке), как только callback его отпустит.
     /// Если callback завис дольше лимита спинов, состояние останется до следующего
@@ -112,6 +121,34 @@ mod tests {
         slot.clear();
         assert_eq!(slot.run(|v| *v), SlotRun::Empty);
         slot.install(9).unwrap(); // после clear снова можно
+    }
+
+    #[test]
+    fn replace_swaps_without_an_empty_window() {
+        let slot = Arc::new(Slot::<u32>::new());
+        slot.install(1).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (s2, st) = (Arc::clone(&slot), Arc::clone(&stop));
+        let rt = std::thread::spawn(move || {
+            let mut empties = 0u64;
+            while !st.load(Ordering::Relaxed) {
+                if let SlotRun::Empty = s2.run(|_| ()) {
+                    empties += 1;
+                }
+                std::thread::yield_now();
+            }
+            empties
+        });
+        for i in 2..2_000u32 {
+            assert!(slot.replace(i).unwrap().is_some());
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(
+            rt.join().unwrap(),
+            0,
+            "RT не должен видеть пустой слот при replace"
+        );
+        assert_eq!(slot.run(|v| *v), SlotRun::Ran(1_999));
     }
 
     #[test]
